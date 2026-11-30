@@ -1,116 +1,172 @@
-# Recipe Planning App: Authentication & Authorization (JWT)
+# Fleet Maintenance Tracker: Docker Compose & Dependency Readiness
 
-A production-grade authentication and authorization prototype for a **Recipe Planning & Grocery List Management** service.
-
-The implementation specifically models:
-1. **Ingredient Substitutions**: Members can customize substitutions in their private grocery lists (e.g. replacing buttermilk with milk + lemon juice, or heavy cream with coconut cream); master substitutions can only be curated by verified `chef` roles.
-2. **Grocery Lists**: Private grocery lists tied to individual member accounts, protected by ownership checks (IDOR protection).
-3. **JWT Authentication & Authorization Flow**: Secure login, password hashing with salt, token expiration, role-based access control (RBAC), and resource ownership verification.
+A multi-container Docker Compose architecture tailored for a **Fleet Maintenance Tracking System** monitoring vehicle health (`OPTIMAL`, `SERVICE_DUE`, `CRITICAL_ALERT`), upcoming service due dates, and persistent service history records.
 
 ---
 
-## Architecture & Endpoints
+## 1. Architecture & Service Topology
 
-| Method | Endpoint | Protection | Description |
+```mermaid
+graph TD
+    subgraph Host ["Docker Engine Host"]
+        User["Client / Maintenance Operator"] -->|HTTP :3000| AppService["fleet-app (Node.js 22 Alpine API)"]
+        
+        subgraph InternalNetwork ["fleet_internal_net (Bridge)"]
+            AppService -->|PostgreSQL :5432| DBService["fleet-db (PostgreSQL 16 Alpine)"]
+        end
+
+        subgraph NamedVolumes ["Docker Named Volumes"]
+            fleet_db_data[("fleet_db_data (/var/lib/postgresql/data)")]
+            fleet_app_records[("fleet_app_records (/data/fleet)")]
+        end
+
+        DBService --- fleet_db_data
+        AppService --- fleet_app_records
+    end
+```
+
+---
+
+## 2. Docker Compose Configuration Highlights
+
+The orchestration is defined in [`docker-compose.yml`](./docker-compose.yml):
+
+1. **Environment Variables**:
+   - Centralized configuration via [`.env`](./.env) and [`.env.example`](./.env.example).
+   - Configures ports, database credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), app environment (`NODE_ENV`), and data directory paths.
+   - Compose uses parameter interpolation with fallbacks (e.g. `${DATABASE_PORT:-5432}`).
+
+2. **Named Volumes (Data Persistence)**:
+   - `fleet_db_data`: Mounted to `/var/lib/postgresql/data` ensuring SQL tables, indexes, and vehicle catalogs survive container teardown (`docker compose down`) and restarts.
+   - `fleet_app_records`: Mounted to `/data/fleet` ensuring application maintenance logs, JSON snapshots, and audit files persist independently of container lifecycles.
+
+3. **Health Checks**:
+   - **Database (`db`)**: Uses `pg_isready -U ${DATABASE_USER} -d ${DATABASE_NAME}` every 5 seconds.
+   - **Application (`app`)**: Uses `wget -qO- http://localhost:3000/api/health || exit 1` every 10 seconds.
+
+4. **Dependency Readiness (`depends_on.condition`)**:
+   - Rather than starting blindly when the `db` container starts, `app` specifies:
+     ```yaml
+     depends_on:
+       db:
+         condition: service_healthy
+     ```
+   - Prevents connection drops, initial race conditions, or unhandled socket errors during database schema provisioning.
+
+5. **Isolated Bridge Network**:
+   - `fleet_internal_net` isolates database traffic from external interfaces.
+
+---
+
+## 3. Endpoints & Fleet Context
+
+| Method | Endpoint | Description | Health / Persistence Role |
 |---|---|---|---|
-| `POST` | `/api/auth/login` | Public | Validates email/password against salted PBKDF2 hash, issues signed JWT (1-hour expiry). |
-| `GET` | `/api/grocery-lists/:listId` | Authenticated + Ownership / Chef | Fetches grocery list with ingredients and substitutions. Restricted to list owner or `chef` role. |
-| `POST` | `/api/grocery-lists/:listId/substitute` | Authenticated + Owner Only | Replaces or substitutes an ingredient in the user's personal grocery list. |
-| `POST` | `/api/substitutions/curate` | Authenticated + Role: `chef` | Adds a verified culinary ingredient substitution to the global master catalog. |
+| `GET` | `/api/health` | Container & dependency readiness probe | Validates DB connection and storage volume writability. Returns 200 (healthy) or 503 (degraded). |
+| `GET` | `/api/fleet/vehicles` | Lists fleet vehicles, odometer readings, and service due dates | Supports status filtering (e.g. `?status=CRITICAL_ALERT`). |
+| `POST` | `/api/fleet/vehicles` | Registers a new vehicle into the fleet | Persisted directly to the named volume. |
+| `POST` | `/api/fleet/records` | Logs service records and updates vehicle health/schedule | Recovers vehicle status from `CRITICAL_ALERT` to `OPTIMAL`. |
+| `GET` | `/api/fleet/vehicles/:id/records` | Retrieves service history for a specific vehicle | Audits all past maintenance performed. |
 
 ---
 
-## Implementation Details
+## 4. Documented Assumptions
 
-### 1. Password Hashing
-- File: [`src/recipeAuthUtils.js`](./src/recipeAuthUtils.js)
-- Implemented using **PBKDF2** with a 16-byte cryptographically secure random salt, 100,000 iterations, and SHA-512 digest (`crypto.pbkdf2Sync`).
-- Verification uses `crypto.timingSafeEqual` to eliminate timing attacks.
-
-### 2. JWT Generation & Expiry
-- Standard HMAC SHA-256 (`HS256`) signed tokens.
-- **Never commits secrets**: Loaded exclusively from `process.env.JWT_SECRET`. Falls back to an isolated ephemeral string strictly during non-production automated testing.
-- Configured default token lifetime of 3600 seconds (`exp = iat + 3600`).
-- Validates token signature with constant-time equality check and rejects tokens where `exp < now`.
-
-### 3. Role & Ownership Checks
-- **Role Check** (`requireRole(['chef'])`): Validates that `req.user.role` matches required roles before allowing mutations to global culinary data.
-- **Ownership Check** (`requireListOwnershipOrChef`): Verifies `req.user.id === groceryList.ownerId` before allowing read or mutation of grocery lists, preventing Insecure Direct Object References (IDOR). Certified chefs can read lists for culinary guidance but cannot tamper with a user's items.
+1. **Database Readiness**: We assume PostgreSQL takes between 2 to 8 seconds to initialize its default tables from `/docker-entrypoint-initdb.d/01-init.sql`. The `condition: service_healthy` readiness condition guarantees the app does not attempt queries before the database engine is ready to accept connections.
+2. **Persistence Guarantee**: We assume Docker named volumes (`fleet_db_data`, `fleet_app_records`) are managed by the local Docker host driver. Data persists across `docker compose restart`, `docker compose down`, and image rebuilds, unless explicitly removed via `docker compose down -v`.
+3. **Internal vs. External Access**: The database port 5432 is exposed for debugging/monitoring, but within the Compose mesh, the app communicates with `db:5432` over the private bridge network `fleet_internal_net`.
 
 ---
 
-## Edge Case Demonstrations
+## 5. One Failure Case (Database Dependency Outage)
 
-### Edge Case 1: Token Expiration (`401 TOKEN_EXPIRED`)
-- When a user's session token crosses the `exp` timestamp, the auth middleware catches it and immediately returns a clean, structured `401` response:
-```json
-{
-  "success": false,
-  "error": {
-    "code": "TOKEN_EXPIRED",
-    "message": "Authentication token has expired. Please log in again."
-  }
-}
+### Scenario: Database Service Outage / Startup Delay
+- **Failure Condition**: If PostgreSQL fails to start (e.g., corrupted data volume, incorrect password credentials, or network interruption), the database health check fails.
+- **Dependency Readiness Behavior**:
+  - Docker Compose detects `db` is `unhealthy` or `starting` and blocks the `app` container from starting, preventing cascading crashes.
+- **Degraded Probe Response (`503 Service Unavailable`)**:
+  - If the database drops while the application is already running, the `/api/health` probe detects the severed connection and returns `503 Degraded`:
+    ```json
+    {
+      "status": "degraded",
+      "timestamp": "2026-11-30T06:00:00.000Z",
+      "dependencies": {
+        "database": {
+          "host": "db",
+          "port": "5432",
+          "name": "fleet_maintenance",
+          "connected": false
+        },
+        "storageVolume": {
+          "path": "/data/fleet",
+          "writable": true
+        }
+      }
+    }
+    ```
+- **How Tested**: Verified in test case #2 (`fleet.test.js`), asserting that severed database connectivity transitions the status from 200 OK to 503 Service Unavailable.
+
+---
+
+## 6. How We Tested the Result
+
+### A. Docker Compose Configuration Validation
+Validated syntax, variable interpolation, health check schemas, and volume bindings using:
+```powershell
+docker-compose config
 ```
-*Tested in test #10: A token issued with negative validity (`-10s`) is rejected.*
+*Result: Validated valid Compose V2 configuration without errors.*
 
-### Edge Case 2: Tampered Token Signature / Privilege Escalation (`401 INVALID_TOKEN`)
-- If an attacker tampers with the base64url payload to escalate their role from `member` to `chef`, the signature check fails via `timingSafeEqual`:
-```json
-{
-  "success": false,
-  "error": {
-    "code": "INVALID_TOKEN",
-    "message": "Token signature or structure is invalid."
-  }
-}
-```
-*Tested in test #11: Alice's valid token payload modified to `role: "chef"` fails signature verification.*
-
-### Edge Case 3: Insecure Direct Object Reference (IDOR) (`403 FORBIDDEN_RESOURCE`)
-- If User A (Alice) attempts to view or mutate User B's (Bob) grocery list (`/api/grocery-lists/list-102`), the ownership check blocks it with `403 FORBIDDEN_RESOURCE`.
-
----
-
-## Threat Note
-
-1. **Secret Storage & Leakage (CWE-798)**:
-   - *Threat*: Hardcoding JWT signing keys in code or source control allows attackers to forge administrative tokens (`role: 'chef'`) and take over all user accounts.
-   - *Mitigation*: The app reads `process.env.JWT_SECRET`. In production, this must be injected via a secret manager (e.g. AWS Secrets Manager, GCP Secret Manager, or Doppler) and rotated periodically.
-2. **Cross-User Data Access (IDOR / BOLA - OWASP API1:2023)**:
-   - *Threat*: In recipe planning and grocery lists, guessing sequential list IDs (`list-101`, `list-102`) could expose personal dietary restrictions, allergies, and household items.
-   - *Mitigation*: The `requireListOwnershipOrChef` middleware inspects the resource owner ID against `req.user.id` on every operation.
-3. **Client-Side Token Storage**:
-   - *Threat*: Storing JWTs in browser `localStorage` exposes them to Cross-Site Scripting (XSS) extraction.
-   - *Mitigation*: For web frontends, tokens should be transported via `HttpOnly`, `Secure`, `SameSite=Strict` cookies with CSRF protection, or in-memory state with short lifetimes.
-
----
-
-## Running Automated Tests
-
-Run the test suite with:
+### B. Automated Startup, Health, and Persistence Test Suite
+Run the automated test suite with:
 ```powershell
 npm test
 ```
 
 ### Verified Test Output
 ```text
-> recipe-planning-auth@1.0.0 test
-> node test/recipe-auth.test.js
+> assignment-app@1.0.0 test
+> node test/fleet.test.js
 
---- Recipe App Authentication & Authorization Test Suite ---
+--- Fleet Maintenance Tracker: Startup, Health & Persistence Test Suite ---
 
-✔ Passed: Valid login returns JWT with 1h expiry
-✔ Passed: Login rejects incorrect password (401 INVALID_CREDENTIALS)
-✔ Passed: Protected route rejects missing token (401 UNAUTHORIZED)
-✔ Passed: Owner accesses own grocery list (200 OK)
-✔ Passed: Ownership check blocks cross-account access (403 FORBIDDEN_RESOURCE)
-✔ Passed: Chef role can inspect grocery list for culinary advice (200 OK)
-✔ Passed: Member role blocked from curating master substitutions (403 FORBIDDEN_ROLE)
-✔ Passed: Chef role successfully curates master substitutions (201 Created)
-✔ Passed: Member adds substitution to own grocery list (201 Created)
-✔ Passed (Edge Case): Expired JWT token strictly rejected (401 TOKEN_EXPIRED)
-✔ Passed (Edge Case): Tampered token signature fails verification (401 INVALID_TOKEN)
+✔ Passed: Healthcheck reports healthy when DB and volume are ready (200 OK)
+✔ Passed (Failure Case): Healthcheck returns 503 degraded when DB dependency fails
+✔ Passed: Queries seeded vehicles and health statuses
+✔ Passed: Writes new vehicle record to volume storage
+✔ Passed: Service record logged, vehicle health restored to OPTIMAL
+✔ Passed (Persistence): Volume data and maintenance updates survive restart
 
-All 11 test scenarios passed successfully!
+All 6 Fleet Maintenance test scenarios passed successfully!
+```
+
+---
+
+## 7. Setup & Running with Docker
+
+### Step 1: Copy environment file
+```powershell
+cp .env.example .env
+```
+
+### Step 2: Build and start the multi-container stack
+```powershell
+docker-compose up --build -d
+```
+
+### Step 3: Check container status and health
+```powershell
+docker-compose ps
+```
+
+### Step 4: Verify persistence across container teardown
+```powershell
+# Stop and remove containers (preserving volumes)
+docker-compose down
+
+# Restart the stack
+docker-compose up -d
+
+# Verify registered vehicles and service records survived restart
+curl http://localhost:3000/api/fleet/vehicles
 ```
