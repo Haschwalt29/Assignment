@@ -1,0 +1,69 @@
+services:
+  # 1. Database Service with Health Check & Persistent Named Volume
+  db:
+    image: postgres:16-alpine
+    container_name: fleet-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DATABASE_NAME:-fleet_maintenance}
+      POSTGRES_USER: ${DATABASE_USER:-fleet_admin}
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-fleet_secure_password_2026}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - fleet_db_data:/var/lib/postgresql/data
+      - ./docker/db-init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${DATABASE_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DATABASE_USER:-fleet_admin} -d ${DATABASE_NAME:-fleet_maintenance}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - fleet_internal_net
+
+  # 2. Fleet Maintenance Tracker Application with Dependency Readiness
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fleet-app
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: ${APP_PORT:-3000}
+      DATABASE_HOST: db
+      DATABASE_PORT: ${DATABASE_PORT:-5432}
+      DATABASE_NAME: ${DATABASE_NAME:-fleet_maintenance}
+      DATABASE_USER: ${DATABASE_USER:-fleet_admin}
+      DATABASE_PASSWORD: ${DATABASE_PASSWORD:-fleet_secure_password_2026}
+      DATABASE_DATA_DIR: ${DATABASE_DATA_DIR:-/data/fleet}
+    volumes:
+      - fleet_app_records:/data/fleet
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    # Strict dependency readiness: App waits until db passes its health check
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/api/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - fleet_internal_net
+
+# Named Volumes for Database & Application Data Persistence
+volumes:
+  fleet_db_data:
+    name: fleet_db_data
+  fleet_app_records:
+    name: fleet_app_records
+
+# Isolated Bridge Network
+networks:
+  fleet_internal_net:
+    driver: bridge
