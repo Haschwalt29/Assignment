@@ -1,172 +1,85 @@
-# Fleet Maintenance Tracker: Docker Compose & Dependency Readiness
+# Library Lending System: CI Pipeline (GitHub Actions)
 
-A multi-container Docker Compose architecture tailored for a **Fleet Maintenance Tracking System** monitoring vehicle health (`OPTIMAL`, `SERVICE_DUE`, `CRITICAL_ALERT`), upcoming service due dates, and persistent service history records.
-
----
-
-## 1. Architecture & Service Topology
-
-```mermaid
-graph TD
-    subgraph Host ["Docker Engine Host"]
-        User["Client / Maintenance Operator"] -->|HTTP :3000| AppService["fleet-app (Node.js 22 Alpine API)"]
-        
-        subgraph InternalNetwork ["fleet_internal_net (Bridge)"]
-            AppService -->|PostgreSQL :5432| DBService["fleet-db (PostgreSQL 16 Alpine)"]
-        end
-
-        subgraph NamedVolumes ["Docker Named Volumes"]
-            fleet_db_data[("fleet_db_data (/var/lib/postgresql/data)")]
-            fleet_app_records[("fleet_app_records (/data/fleet)")]
-        end
-
-        DBService --- fleet_db_data
-        AppService --- fleet_app_records
-    end
-```
+A Continuous Integration (CI) pipeline for the **Library Lending System** Express API (`src/app.js`, `src/server.js`), covering **book availability checks**, **hold reservations**, and **overdue reminder batches**.
 
 ---
 
-## 2. Docker Compose Configuration Highlights
+## 1. Workflow Overview
 
-The orchestration is defined in [`docker-compose.yml`](./docker-compose.yml):
+Defined in [`.github/workflows/library-lending-ci.yml`](./.github/workflows/library-lending-ci.yml):
 
-1. **Environment Variables**:
-   - Centralized configuration via [`.env`](./.env) and [`.env.example`](./.env.example).
-   - Configures ports, database credentials (`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`), app environment (`NODE_ENV`), and data directory paths.
-   - Compose uses parameter interpolation with fallbacks (e.g. `${DATABASE_PORT:-5432}`).
-
-2. **Named Volumes (Data Persistence)**:
-   - `fleet_db_data`: Mounted to `/var/lib/postgresql/data` ensuring SQL tables, indexes, and vehicle catalogs survive container teardown (`docker compose down`) and restarts.
-   - `fleet_app_records`: Mounted to `/data/fleet` ensuring application maintenance logs, JSON snapshots, and audit files persist independently of container lifecycles.
-
-3. **Health Checks**:
-   - **Database (`db`)**: Uses `pg_isready -U ${DATABASE_USER} -d ${DATABASE_NAME}` every 5 seconds.
-   - **Application (`app`)**: Uses `wget -qO- http://localhost:3000/api/health || exit 1` every 10 seconds.
-
-4. **Dependency Readiness (`depends_on.condition`)**:
-   - Rather than starting blindly when the `db` container starts, `app` specifies:
-     ```yaml
-     depends_on:
-       db:
-         condition: service_healthy
-     ```
-   - Prevents connection drops, initial race conditions, or unhandled socket errors during database schema provisioning.
-
-5. **Isolated Bridge Network**:
-   - `fleet_internal_net` isolates database traffic from external interfaces.
+- **Triggers**:
+  - `push` to `main` and `feature/library-lending-*` branches
+  - `pull_request` targeting `main`
+  - `workflow_dispatch` with an optional `simulate_failing_test` boolean input to trigger the intentional failing-test regression demo on demand
+- **Pipeline Steps (`lint-and-test` job on `ubuntu-latest`)**:
+  1. `actions/checkout@v4` — checks out repository code
+  2. `actions/setup-node@v4` — provisions Node.js 22 with `npm` dependency caching
+  3. `npm ci` — performs a clean, deterministic install from `package-lock.json`
+  4. `npm run lint` — runs ESLint (`eslint.config.mjs`) across library source, test, and demo files
+  5. `npm run test:library` — executes all 12 Library Lending integration assertions (`test/test.js`)
+  6. `npm run demo:library` — exercises valid and invalid availability, hold, and overdue reminder requests (`test/demo.js`)
+  7. `npm run test:library:fail` *(only when `simulate_failing_test == true`)* — runs the regression scenario (`test/library-failing-scenario.js`) to demonstrate CI failure blocking
 
 ---
 
-## 3. Endpoints & Fleet Context
+## 2. Setup & Local Commands
 
-| Method | Endpoint | Description | Health / Persistence Role |
-|---|---|---|---|
-| `GET` | `/api/health` | Container & dependency readiness probe | Validates DB connection and storage volume writability. Returns 200 (healthy) or 503 (degraded). |
-| `GET` | `/api/fleet/vehicles` | Lists fleet vehicles, odometer readings, and service due dates | Supports status filtering (e.g. `?status=CRITICAL_ALERT`). |
-| `POST` | `/api/fleet/vehicles` | Registers a new vehicle into the fleet | Persisted directly to the named volume. |
-| `POST` | `/api/fleet/records` | Logs service records and updates vehicle health/schedule | Recovers vehicle status from `CRITICAL_ALERT` to `OPTIMAL`. |
-| `GET` | `/api/fleet/vehicles/:id/records` | Retrieves service history for a specific vehicle | Audits all past maintenance performed. |
+Requirements: Node.js `18+` (CI uses Node.js `22`).
 
----
-
-## 4. Documented Assumptions
-
-1. **Database Readiness**: We assume PostgreSQL takes between 2 to 8 seconds to initialize its default tables from `/docker-entrypoint-initdb.d/01-init.sql`. The `condition: service_healthy` readiness condition guarantees the app does not attempt queries before the database engine is ready to accept connections.
-2. **Persistence Guarantee**: We assume Docker named volumes (`fleet_db_data`, `fleet_app_records`) are managed by the local Docker host driver. Data persists across `docker compose restart`, `docker compose down`, and image rebuilds, unless explicitly removed via `docker compose down -v`.
-3. **Internal vs. External Access**: The database port 5432 is exposed for debugging/monitoring, but within the Compose mesh, the app communicates with `db:5432` over the private bridge network `fleet_internal_net`.
-
----
-
-## 5. One Failure Case (Database Dependency Outage)
-
-### Scenario: Database Service Outage / Startup Delay
-- **Failure Condition**: If PostgreSQL fails to start (e.g., corrupted data volume, incorrect password credentials, or network interruption), the database health check fails.
-- **Dependency Readiness Behavior**:
-  - Docker Compose detects `db` is `unhealthy` or `starting` and blocks the `app` container from starting, preventing cascading crashes.
-- **Degraded Probe Response (`503 Service Unavailable`)**:
-  - If the database drops while the application is already running, the `/api/health` probe detects the severed connection and returns `503 Degraded`:
-    ```json
-    {
-      "status": "degraded",
-      "timestamp": "2026-11-30T06:00:00.000Z",
-      "dependencies": {
-        "database": {
-          "host": "db",
-          "port": "5432",
-          "name": "fleet_maintenance",
-          "connected": false
-        },
-        "storageVolume": {
-          "path": "/data/fleet",
-          "writable": true
-        }
-      }
-    }
-    ```
-- **How Tested**: Verified in test case #2 (`fleet.test.js`), asserting that severed database connectivity transitions the status from 200 OK to 503 Service Unavailable.
-
----
-
-## 6. How We Tested the Result
-
-### A. Docker Compose Configuration Validation
-Validated syntax, variable interpolation, health check schemas, and volume bindings using:
 ```powershell
-docker-compose config
-```
-*Result: Validated valid Compose V2 configuration without errors.*
+# Clean install matching CI
+npm ci
 
-### B. Automated Startup, Health, and Persistence Test Suite
-Run the automated test suite with:
-```powershell
-npm test
+# Run ESLint code quality and syntax checks
+npm run lint
+
+# Run Library Lending integration tests (12 assertions)
+npm run test:library
+
+# Run valid & invalid request demonstration
+npm run demo:library
+
+# Run the intentional failing-test scenario (exits with code 1)
+npm run test:library:fail
 ```
 
-### Verified Test Output
+---
+
+## 3. Design Decisions
+
+1. **Deterministic Installs with `npm ci`**:
+   - Uses `npm ci` instead of `npm install` so CI strictly honors `package-lock.json` and fails if lockfile and `package.json` drift out of sync.
+2. **Scoped ESLint Flat Config (`eslint.config.mjs`)**:
+   - Enforces `no-unused-vars` (allowing Express 4-argument error middleware `next`), `no-undef`, `no-var`, `prefer-const`, `eqeqeq`, `semi`, `no-unreachable`, and `no-constant-condition` on the Library Lending modules (`src/app.js`, `src/server.js`, `test/*.js`).
+3. **Fail-Fast Ordering (`lint` before `test`)**:
+   - Linting runs before integration tests so syntax mistakes, undefined references, or style violations fail in seconds without spinning up test HTTP servers.
+4. **Non-Destructive Regression Demonstration (`workflow_dispatch` + `test:library:fail`)**:
+   - Keeps the default branch build green while providing an executable regression script (`test/library-failing-scenario.js`) that can be run locally or triggered manually in GitHub Actions to prove failure blocking.
+
+---
+
+## 4. Failing-Test Scenario & How the Pipeline Blocks Bad Changes
+
+### Scenario: Duplicate Hold Regression (`POST /holds`)
+In the Library Lending System, a patron is only allowed one active hold per book; duplicate attempts must return `409 HOLD_ALREADY_EXISTS`.
+
+In [`test/library-failing-scenario.js`](./test/library-failing-scenario.js), `createRegressedLibraryApp()` simulates a developer accidentally removing the duplicate-hold check so `POST /holds` returns `201 Created` instead of `409 Conflict`:
+
 ```text
-> assignment-app@1.0.0 test
-> node test/fleet.test.js
+> npm run test:library:fail
 
---- Fleet Maintenance Tracker: Startup, Health & Persistence Test Suite ---
+--- CI Failing-Test Scenario: Library Lending Regression Check ---
 
-✔ Passed: Healthcheck reports healthy when DB and volume are ready (200 OK)
-✔ Passed (Failure Case): Healthcheck returns 503 degraded when DB dependency fails
-✔ Passed: Queries seeded vehicles and health statuses
-✔ Passed: Writes new vehicle record to volume storage
-✔ Passed: Service record logged, vehicle health restored to OPTIMAL
-✔ Passed (Persistence): Volume data and maintenance updates survive restart
+Checking duplicate hold conflict enforcement on POST /holds...
 
-All 6 Fleet Maintenance test scenarios passed successfully!
+✖ CI TEST FAILURE DETECTED (Pipeline Blocked):
+  Expected HTTP 409 HOLD_ALREADY_EXISTS when patron-777 places a duplicate hold on book-102, but received HTTP 201
+
+201 !== 409
 ```
 
----
-
-## 7. Setup & Running with Docker
-
-### Step 1: Copy environment file
-```powershell
-cp .env.example .env
-```
-
-### Step 2: Build and start the multi-container stack
-```powershell
-docker-compose up --build -d
-```
-
-### Step 3: Check container status and health
-```powershell
-docker-compose ps
-```
-
-### Step 4: Verify persistence across container teardown
-```powershell
-# Stop and remove containers (preserving volumes)
-docker-compose down
-
-# Restart the stack
-docker-compose up -d
-
-# Verify registered vehicles and service records survived restart
-curl http://localhost:3000/api/fleet/vehicles
-```
+### How CI Blocks Bad Changes
+1. **Non-Zero Exit Code**: When `npm run lint` finds a lint violation or `npm run test:library` fails an assertion (e.g., broken availability calculation, missing `409` duplicate-hold guard, or bypassed `daysOverdueMin` validation), the process exits with code `1`.
+2. **Failed GitHub Check Status**: GitHub Actions immediately halts subsequent steps in the `lint-and-test` job and marks the commit / Pull Request check status as **Failed (`✖`)**.
+3. **Branch Protection Gate**: With a GitHub branch protection rule on `main` requiring the `Install, Lint & Test Library Lending API` status check to pass before merging, GitHub disables the **Merge pull request** button until the regression is fixed and a passing commit is pushed.

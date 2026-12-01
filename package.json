@@ -9,7 +9,10 @@
     "test:fleet": "node test/fleet.test.js",
     "test:recipe": "node test/recipe-auth.test.js",
     "test:inventory": "node test/react-inventory.test.js",
-    "test:library": "node test/test.js"
+    "test:library": "node test/test.js",
+    "test:library:fail": "node test/library-failing-scenario.js",
+    "demo:library": "node test/demo.js",
+    "lint": "eslint src/app.js src/server.js test/test.js test/demo.js test/library-failing-scenario.js"
   },
   "keywords": [
     "docker-compose",
@@ -20,5 +23,8 @@
   ],
   "dependencies": {
     "express": "^5.3.0"
+  },
+  "devDependencies": {
+    "eslint": "^10.16.0"
   }
 }

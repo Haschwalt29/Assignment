@@ -1,0 +1,48 @@
+name: Library Lending System CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/library-lending-*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      simulate_failing_test:
+        description: 'Run the intentional failing-test regression scenario to demonstrate CI blocking'
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  lint-and-test:
+    name: Install, Lint & Test Library Lending API
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies cleanly
+        run: npm ci
+
+      - name: Run ESLint (code quality & syntax checks)
+        run: npm run lint
+
+      - name: Run Library Lending API test suite (availability, holds, overdue reminders)
+        run: npm run test:library
+
+      - name: Verify Library Lending demo scenarios
+        run: npm run demo:library
+
+      - name: Demonstrate failing-test scenario (only when manually triggered)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.simulate_failing_test == true }}
+        run: npm run test:library:fail
