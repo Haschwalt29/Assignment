@@ -1,106 +1,96 @@
-# Inventory Manager: Linux Troubleshooting (WSL2 Ubuntu)
+# Recipe Planning App: Networking & HTTP Debugging
 
-A Linux/WSL2 operational troubleshooting workflow for an **Inventory Manager** service (`scripts/inventory_service.py`) that monitors **stock thresholds** (`CRITICAL_LOW`, `REORDER_NEEDED`, `HEALTHY`) and dispatches **supplier replenishment orders**, diagnosing and resolving a simulated port-binding failure (`Errno 98: Address already in use`) on port `8085`.
-
----
-
-## 1. The 5 Linux Inspection Commands Used
-
-Executed inside **WSL2 Ubuntu** (`Linux 6.6.87.2-microsoft-standard-WSL2`):
-
-| Area | Command Used | Purpose in Inventory Manager Context |
-|---|---|---|
-| **1. Processes** | `ps aux \| grep -E 'PID\|python3\|inventory'` | Inspect active Python processes, PIDs, user ownership (`user1`), and command lines to locate stale supplier-sync or inventory workers. |
-| **2. Disk** | `df -h / /tmp /mnt/d` | Confirm root (`/`), `/tmp` log storage (`2%` used, `941G` free), and workspace mount (`/mnt/d`) are not exhausted (`ENOSPC`), ruling out disk-full startup or log-write failures. |
-| **3. Ports** | `ss -tulpn \| grep :8085` | Identify the exact TCP listener socket and owning PID (`users:(("python3",pid=394,fd=3))`) occupying `127.0.0.1:8085`. |
-| **4. Permissions** | `ls -la /tmp/inventory-manager` | Verify POSIX permissions on `/tmp/inventory-manager` (`drwxr-x---` / `0750`), `thresholds.json` (`-rw-r-----` / `0640`), and `inventory.log` (`-rw-r-----` / `0640`) so the service user can read threshold configs and append logs without world-writable exposure. |
-| **5. Logs** | `tail -n 20 /tmp/inventory-manager/inventory.log` | Inspect startup alerts (`STOCK_THRESHOLD_BREACH`) and the exact socket bind error (`BIND_FAILED host=127.0.0.1 port=8085 errno=98 message=Address already in use`), then verify healthy recovery after remediation. |
+An end-to-end networking and HTTP debugging investigation for the **Recipe Planning App** (`src/recipeApp.js`), tracing browser-to-server traffic for **ingredient substitutions** (`GET /api/substitutions`, `POST /api/grocery-lists/:listId/substitute`) and **grocery list reads** (`GET /api/grocery-lists/:listId`).
 
 ---
 
-## 2. Port-Binding Troubleshooting Walkthrough
+## 1. Request Path: Browser to Server
 
-1. **Incident Simulation**:
-   - A stale legacy supplier-sync poller process (`PID 394`) holds TCP `127.0.0.1:8085`.
-   - Starting `scripts/inventory_service.py` on port `8085` (with `allow_reuse_address = False`) logs the stock threshold breach for `SKU-BRG-01`, fails to bind, logs `BIND_FAILED ... errno=98 message=Address already in use`, and exits with code `1`.
-2. **Diagnosis via Linux Shell**:
-   - `ps aux` shows the rogue `python3` socket process (`PID 394`).
-   - `df -h` confirms ample disk space (`941G` free on `/tmp`).
-   - `ls -la /tmp/inventory-manager` confirms `user1` owns `thresholds.json` and `inventory.log` with `0640` permissions (ruling out `EACCES`).
-   - `ss -tulpn | grep :8085` and `tail -n 20 /tmp/inventory-manager/inventory.log` pinpoint port `8085` contention by `PID 394`.
-3. **Remediation & Verification**:
-   - Terminate the blocking process (`kill 394`), verify port `8085` is clear with `ss -tulpn`, restart `scripts/inventory_service.py` (`PID 416`), and confirm `/health`, `/api/inventory/thresholds`, and `POST /api/inventory/replenish` (`PO-1001` for 40 units from `Precision Parts Corp`) return `200`/`201`.
+When a user on the recipe planner frontend (`http://localhost:5173` or `https://planner.homecook.local`) replaces `"heavy cream"` with `"coconut cream"` in grocery list `list-101` (`POST /api/grocery-lists/list-101/substitute`):
+
+1. **DNS Resolution**:
+   - The browser checks its internal DNS cache, OS resolver cache (`/etc/hosts` / Windows DNS client), and recursive DNS servers for the API hostname (`A` IPv4 / `AAAA` IPv6 records).
+   - Locally, `dns.promises.lookup('localhost')` resolved to `::1` (IPv6) in `7.58ms`.
+2. **TCP & TLS Handshake**:
+   - **TCP**: Browser opens a TCP connection to `<resolved-ip>:<port>` via the 3-way handshake (`SYN` -> `SYN-ACK` -> `ACK`). If no process is listening, the kernel immediately replies `RST` (`ECONNREFUSED`).
+   - **TLS (Production HTTPS)**: Over port `443`, the client sends `ClientHello` (SNI hostname + TLS 1.3 cipher suites), verifies the server certificate chain against the OS/browser CA trust store (SAN match + validity window), and completes ECDHE key exchange before any HTTP bytes or JWT `Authorization` headers traverse the wire.
+3. **CORS Preflight (`OPTIONS`)**:
+   - Because the request sends `Authorization: Bearer <jwt>` and `Content-Type: application/json` from a different origin (`http://localhost:5173` -> API port), it is **not** a CORS simple request.
+   - The browser first sends `OPTIONS /api/grocery-lists/list-101/substitute` with `Origin`, `Access-Control-Request-Method: POST`, and `Access-Control-Request-Headers: authorization, content-type`.
+4. **HTTP Request, Routing & Status Codes**:
+   - Once preflight succeeds (`204 No Content`), the browser sends the `POST` payload.
+   - Express routes the request through CORS middleware -> `express.json()` -> `authenticateToken` -> `requireListOwnershipOrChef` -> handler, returning:
+     - `204 No Content`: Valid CORS preflight approved
+     - `200 OK`: Successful login or grocery list / substitution catalog lookup
+     - `201 Created`: Ingredient substitution persisted to the grocery list
+     - `400 Bad Request`: Missing `originalIngredient` or `substituteIngredient`
+     - `401 Unauthorized`: Missing, malformed, or expired Bearer JWT
+     - `403 Forbidden`: Cross-user grocery list access (IDOR) or disallowed CORS origin/header
+     - `404 Not Found`: Unknown `listId`
+     - `500 Internal Server Error`: Unhandled exception caught by centralized error middleware
 
 ---
 
-## 3. Observed Test & Script Outputs (WSL2 Ubuntu)
+## 2. Reproduced Network / API Failure & Diagnosis
 
-### A. Full Linux Troubleshooting Script (`bash scripts/verify_inventory_linux.sh`)
+### Failure Case: Missing CORS Middleware on Express 5 (`OPTIONS 200` without CORS Headers)
+- **Symptom in Browser**: Clicking *"Substitute Ingredient"* on the frontend fails in the browser network tab (`CORS error`) even though server access logs show HTTP `200` for `OPTIONS /api/grocery-lists/list-101/substitute`.
+- **Reproduced Output** (`npm run debug:recipe` with `corsEnabled: false`):
+  ```text
+  [3. API/CORS Failure Reproduction] Sending preflight OPTIONS on 127.0.0.1:53884 (CORS disabled)...
+    HTTP Status: 200 (6.89ms), Allow: POST
+    Access-Control-Allow-Origin: <MISSING>
+    Access-Control-Allow-Headers: <MISSING>
+    Diagnosis: Express auto-responded 200 (Allow: POST) without CORS headers; browser aborts subsequent POST with CORS error.
+  ```
+- **Root-Cause Diagnosis**: Because a `POST` route exists at `/api/grocery-lists/:listId/substitute`, Express 5's router automatically handles `OPTIONS` with `200 OK` and `Allow: POST`. Without explicit CORS middleware, `Access-Control-Allow-Origin` and `Access-Control-Allow-Headers` (`Authorization`, `Content-Type`) are omitted, so the browser blocks the actual `POST` before sending the JWT.
+- **Secondary Transport Failure Tested**: Connecting to an unbound port reproduces kernel-level TCP `ECONNREFUSED` (`SYN` -> `RST`), verified in both `recipe_http_debug.js` and `recipe-networking.test.js`.
 
-```text
-=== STEP 1: Simulate stale supplier-sync poller holding port 8085 ===
-Started conflicting legacy supplier-sync process PID=394 on 127.0.0.1:8085
+---
 
-=== STEP 2: Attempt to start Inventory Manager service on port 8085 (expected to fail) ===
-2026-12-02 05:19:13,882 [WARNING] STOCK_THRESHOLD_BREACH sku=SKU-BRG-01 stock=4 lowThreshold=10 supplier=Precision Parts Corp
-2026-12-02 05:19:13,882 [ERROR] BIND_FAILED host=127.0.0.1 port=8085 errno=98 message=Address already in use
-Inventory service exited with status 1
+## 3. Compact Implementation Note & Edge Case
 
-=== COMMAND 1 (Processes): ps aux | grep -E 'PID|python3|inventory' ===
-USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND
-root         189  3.5  0.2 107024 22144 ?        Ssl  05:19   0:00 /usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal
-user1        291  0.6  0.0   4752  3328 pts/0    Ss+  05:19   0:00 bash scripts/verify_inventory_linux.sh
-user1        394  1.6  0.1  15540 10880 pts/0    S+   05:19   0:00 python3 -c  import socket, time s = socket.socket(socket.AF_INET, socket.SOCK_STREAM) s.bind(('127.0.0.1', 8085)) s.listen(5) time.sleep(60) 
+### Implementation (`src/recipeApp.js`)
+- Added allowlist-based CORS middleware in `createRecipeApp()` permitting `http://localhost:5173` and `https://planner.homecook.local` with methods `GET, POST, OPTIONS` and headers `Content-Type, Authorization, X-Request-Id`.
+- Always emits `Vary: Origin` so intermediate caches/CDNs never serve one origin's `Access-Control-Allow-Origin` header to another origin.
+- Added `GET /api/substitutions` (supporting `?ingredient=` filtering) for frontend substitution lookup.
 
-=== COMMAND 2 (Disk): df -h / /tmp /mnt/d ===
-Filesystem      Size  Used Avail Use% Mounted on
-/dev/sdd       1007G   15G  941G   2% /
-/dev/sdd       1007G   15G  941G   2% /
-D:\             455G  386G   70G  85% /mnt/d
+### Edge Case Demonstrated: Untrusted Origin & Disallowed Preflight Header
+- **Untrusted Origin (`Origin: https://evil-scraper.example`)**:
+  - Preflight `OPTIONS` returns `403 CORS_ORIGIN_NOT_ALLOWED` with no `Access-Control-Allow-Origin` header.
+  - `GET /api/substitutions` omits `Access-Control-Allow-Origin` and sets `Vary: Origin`, preventing browser scripts on untrusted sites from reading substitution data.
+- **Disallowed Custom Header (`Access-Control-Request-Headers: authorization, x-debug-bypass`)**:
+  - Even from an allowlisted origin, requesting an unapproved header returns `403 CORS_HEADER_NOT_ALLOWED`.
 
-=== COMMAND 3 (Ports): ss -tulpn | grep :8085 ===
-tcp   LISTEN 0      5           127.0.0.1:8085      0.0.0.0:*    users:(("python3",pid=394,fd=3))
+---
 
-=== COMMAND 4 (Permissions): ls -la /tmp/inventory-manager ===
-total 16
-drwxr-x---  2 user1 user1 4096 Dec  2 05:19 .
-drwxrwxrwt 10 root  root  4096 Dec  2 05:19 ..
--rw-r-----  1 user1 user1  235 Dec  2 05:19 inventory.log
--rw-r-----  1 user1 user1  418 Dec  2 05:19 thresholds.json
+## 4. Verification & Test Commands
 
-=== COMMAND 5 (Logs): tail -n 20 /tmp/inventory-manager/inventory.log ===
-2026-12-02 05:19:13,882 [WARNING] STOCK_THRESHOLD_BREACH sku=SKU-BRG-01 stock=4 lowThreshold=10 supplier=Precision Parts Corp
-2026-12-02 05:19:13,882 [ERROR] BIND_FAILED host=127.0.0.1 port=8085 errno=98 message=Address already in use
+```powershell
+# Run Recipe Auth tests (11 assertions)
+npm run test:recipe
 
-=== STEP 3: Remediate port conflict and restart Inventory Manager ===
-Identified blocking PID via lsof: 394
-Confirming port 8085 is now free:
-(no listener on port 8085)
-2026-12-02 05:19:14,342 [WARNING] STOCK_THRESHOLD_BREACH sku=SKU-BRG-01 stock=4 lowThreshold=10 supplier=Precision Parts Corp
-2026-12-02 05:19:14,345 [INFO] INVENTORY_SERVICE_STARTED pid=416 listening=127.0.0.1:8085
+# Run Networking & HTTP Debugging tests (7 assertions)
+npm run test:networking
 
-=== STEP 4: Verify Inventory Manager listening and responding ===
-tcp   LISTEN 0      5           127.0.0.1:8085      0.0.0.0:*    users:(("python3",pid=416,fd=4))
-{"status": "healthy", "service": "inventory-manager", "pid": 416, "timestamp": "2026-12-02T05:19:14.869519+00:00"}
-{"success": true, "itemCount": 2, "replenishmentQueueCount": 0, "data": [...]}
-{"success": true, "data": {"orderId": "PO-1001", "sku": "SKU-BRG-01", "supplier": "Precision Parts Corp", "quantity": 40, "leadTimeDays": 4, "createdAt": "2026-12-02T05:19:14.880640+00:00"}}
+# Run live DNS / TCP / CORS debugging trace
+npm run debug:recipe
 ```
 
-### B. Automated Unit Test (`python3 test/test_inventory_service.py`)
-
+### Observed Output (`npm run test:networking`)
 ```text
-test_port_bind_failure_then_recovery (__main__.TestInventoryServiceLinuxTroubleshooting.test_port_bind_failure_then_recovery) ... ok
+> assignment-app@1.0.0 test:networking
+> node test/recipe-networking.test.js
 
-----------------------------------------------------------------------
-Ran 1 test in 0.384s
+--- Recipe Planning App: Networking & HTTP Debugging Test Suite ---
 
-OK
+✔ Passed: DNS lookup resolves localhost -> ::1
+✔ Passed (Failure Reproduction): Closed port triggers ECONNREFUSED during TCP handshake
+✔ Passed (Failure Reproduction): Missing CORS middleware returns 200 Allow: POST without Access-Control-Allow-Origin (browser blocks POST)
+✔ Passed: Preflight OPTIONS returns 204 with Access-Control-Allow-Origin and Vary: Origin
+✔ Passed: End-to-end authenticated substitution and catalog filter succeed with CORS headers
+✔ Passed (Edge Case): Untrusted origin blocked on preflight (403) and omitted from Allow-Origin
+✔ Passed (Edge Case): Disallowed custom preflight header rejected with 403 CORS_HEADER_NOT_ALLOWED
+
+All 7 networking & HTTP debugging tests passed successfully!
 ```
-
----
-
-## 4. Trade-off Note
-
-- **Strict Port Binding (`allow_reuse_address = False`) & Terminating Conflicting PID vs. Ephemeral Port Fallback**:
-  - **Choice Made**: Configured `StrictHTTPServer` with `allow_reuse_address = False` on the fixed port `8085` and remediated by identifying and terminating the stale blocking process (`kill <PID>`).
-  - **Trade-off**: Failing fast on `EADDRINUSE` guarantees downstream supplier-replenishment cron jobs and health probes always reach the expected port (`8085`) and never silently talk to a stale process or orphan port. The trade-off is that rapid restarts during `TIME_WAIT` or an unmanaged conflict cause brief downtime until the stale PID is cleared or `SO_REUSEADDR` is enabled; in production, managing the service under `systemd` (`Restart=on-failure`) or changing `INVENTORY_PORT` via environment config avoids manual intervention.

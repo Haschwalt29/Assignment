@@ -6,8 +6,71 @@ const {
   verifyJwt
 } = require('./recipeAuthUtils');
 
-function createRecipeApp() {
+const DEFAULT_ALLOWED_ORIGINS = [
+  'http://localhost:5173',
+  'https://planner.homecook.local'
+];
+
+function createRecipeApp(options = {}) {
   const app = express();
+  const corsEnabled = options.corsEnabled !== undefined ? options.corsEnabled : true;
+  const allowedOrigins = options.allowedOrigins || DEFAULT_ALLOWED_ORIGINS;
+  const allowedHeaders = ['Content-Type', 'Authorization', 'X-Request-Id'];
+
+  if (corsEnabled) {
+    app.use((req, res, next) => {
+      const origin = req.headers.origin;
+      // Vary ensures proxies/CDNs cache responses separately per Origin
+      res.setHeader('Vary', 'Origin');
+
+      if (!origin) {
+        return next();
+      }
+
+      if (!allowedOrigins.includes(origin)) {
+        if (req.method === 'OPTIONS') {
+          return res.status(403).json({
+            success: false,
+            error: {
+              code: 'CORS_ORIGIN_NOT_ALLOWED',
+              message: `Origin '${origin}' is not permitted by recipe API CORS policy.`
+            }
+          });
+        }
+        return next();
+      }
+
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', allowedHeaders.join(', '));
+      res.setHeader('Access-Control-Max-Age', '600');
+
+      if (req.method === 'OPTIONS') {
+        const requestedHeaders = req.headers['access-control-request-headers'];
+        if (requestedHeaders) {
+          const requestedList = requestedHeaders
+            .split(',')
+            .map((h) => h.trim().toLowerCase())
+            .filter(Boolean);
+          const allowedLower = allowedHeaders.map((h) => h.toLowerCase());
+          const disallowed = requestedList.filter((h) => !allowedLower.includes(h));
+          if (disallowed.length > 0) {
+            return res.status(403).json({
+              success: false,
+              error: {
+                code: 'CORS_HEADER_NOT_ALLOWED',
+                message: `Requested header(s) [${disallowed.join(', ')}] not permitted in CORS preflight.`
+              }
+            });
+          }
+        }
+        return res.status(204).end();
+      }
+
+      next();
+    });
+  }
+
   app.use(express.json());
 
   // In-memory Users store with pre-hashed passwords
@@ -243,7 +306,22 @@ function createRecipeApp() {
     });
   });
 
-  // 4. Role-Protected Route: Curate master ingredient substitutions (Chef role only)
+  // 4. Public/Authenticated Read Route: List curated ingredient substitutions
+  app.get('/api/substitutions', (req, res) => {
+    const { ingredient } = req.query;
+    let list = ingredientSubstitutions;
+    if (ingredient && typeof ingredient === 'string') {
+      const needle = ingredient.trim().toLowerCase();
+      list = list.filter((s) => s.originalIngredient.toLowerCase().includes(needle));
+    }
+    res.json({
+      success: true,
+      count: list.length,
+      data: list
+    });
+  });
+
+  // 5. Role-Protected Route: Curate master ingredient substitutions (Chef role only)
   app.post('/api/substitutions/curate', authenticateToken, requireRole(['chef']), (req, res) => {
     const { originalIngredient, substitute, dietaryTag } = req.body || {};
 
