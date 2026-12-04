@@ -94,3 +94,10 @@ npm run debug:recipe
 
 All 7 networking & HTTP debugging tests passed successfully!
 ```
+
+## Weather-Aware Gardening Test Strategy
+
+The forecast-based gardening business rules, API integration test, test setup,
+and edge-case rationale are documented in
+[GARDEN_WEATHER_TESTING.md](./GARDEN_WEATHER_TESTING.md). Run them with
+`npm run test:garden-weather`.
