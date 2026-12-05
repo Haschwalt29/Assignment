@@ -7,6 +7,7 @@
     "start": "node src/fleetServer.js",
     "test": "node test/fleet.test.js",
     "test:fleet": "node test/fleet.test.js",
+    "test:fleet-cache": "node --test test/fleet-cache.test.js",
     "test:recipe": "node test/recipe-auth.test.js",
     "test:networking": "node test/recipe-networking.test.js",
     "debug:recipe": "node scripts/recipe_http_debug.js",
@@ -21,6 +22,7 @@
     "dependency-readiness"
   ],
   "dependencies": {
-    "express": "^5.3.0"
+    "express": "^5.3.0",
+    "redis": "^6.4.0"
   }
 }

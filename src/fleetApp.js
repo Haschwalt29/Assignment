@@ -2,9 +2,14 @@ const express = require('express');
 const fs = require('fs');
 const path = require('path');
 
+const VEHICLES_CACHE_KEY = 'fleet:vehicles:v1';
+const VEHICLES_CACHE_TTL_SECONDS = 60;
+
 function createFleetApp(options = {}) {
   const app = express();
   app.use(express.json());
+  const cache = options.cache;
+  const logger = options.logger || console;
 
   // Configuration from Environment Variables with fallbacks
   const config = {
@@ -88,6 +93,41 @@ function createFleetApp(options = {}) {
 
   // Active state
   let state = loadPersistedRecords();
+  const loadVehicles = options.loadVehicles || (() => state.vehicles);
+
+  async function getVehicles() {
+    if (!cache) return await loadVehicles();
+
+    try {
+      const cachedVehicles = await cache.get(VEHICLES_CACHE_KEY);
+      if (cachedVehicles !== null) {
+        const parsedVehicles = JSON.parse(cachedVehicles);
+        if (Array.isArray(parsedVehicles)) return parsedVehicles;
+        logger.warn('[fleet-cache] Ignoring invalid cached vehicle payload.');
+      }
+    } catch (error) {
+      logger.warn(`[fleet-cache] Cache read failed; using source data: ${error.message}`);
+    }
+
+    const vehicles = await loadVehicles();
+    try {
+      await cache.set(VEHICLES_CACHE_KEY, JSON.stringify(vehicles), {
+        EX: VEHICLES_CACHE_TTL_SECONDS
+      });
+    } catch (error) {
+      logger.warn(`[fleet-cache] Cache write failed; serving source data: ${error.message}`);
+    }
+    return vehicles;
+  }
+
+  async function invalidateVehiclesCache() {
+    if (!cache) return;
+    try {
+      await cache.del(VEHICLES_CACHE_KEY);
+    } catch (error) {
+      logger.warn(`[fleet-cache] Invalidation failed; entry expires in ${VEHICLES_CACHE_TTL_SECONDS}s: ${error.message}`);
+    }
+  }
 
   // Allow test mocking of database connectivity
   let dbHealthy = options.mockDbHealthy !== undefined ? options.mockDbHealthy : true;
@@ -131,23 +171,26 @@ function createFleetApp(options = {}) {
   });
 
   // 2. Query Fleet Vehicle Health & Service Due Dates
-  app.get('/api/fleet/vehicles', (req, res) => {
-    const { status } = req.query;
-    let list = state.vehicles;
+  app.get('/api/fleet/vehicles', async (req, res, next) => {
+    try {
+      const { status } = req.query;
+      const vehicles = await getVehicles();
+      const list = status
+        ? vehicles.filter((v) => v.healthStatus.toUpperCase() === status.toUpperCase())
+        : vehicles;
 
-    if (status) {
-      list = list.filter((v) => v.healthStatus.toUpperCase() === status.toUpperCase());
+      res.json({
+        success: true,
+        count: list.length,
+        data: list
+      });
+    } catch (error) {
+      next(error);
     }
-
-    res.json({
-      success: true,
-      count: list.length,
-      data: list
-    });
   });
 
   // 3. Register New Vehicle to Fleet
-  app.post('/api/fleet/vehicles', (req, res) => {
+  app.post('/api/fleet/vehicles', async (req, res) => {
     const { id, vin, model, year, currentOdometerKm, healthStatus, nextServiceDueDate } = req.body || {};
 
     if (!id || !vin || !model || !year || !nextServiceDueDate) {
@@ -177,6 +220,7 @@ function createFleetApp(options = {}) {
 
     state.vehicles.push(newVehicle);
     savePersistedRecords(state);
+    await invalidateVehiclesCache();
 
     res.status(201).json({
       success: true,
@@ -186,7 +230,7 @@ function createFleetApp(options = {}) {
   });
 
   // 4. Log Service Maintenance Record (Updates Vehicle Health & Due Date)
-  app.post('/api/fleet/records', (req, res) => {
+  app.post('/api/fleet/records', async (req, res) => {
     const { vehicleId, serviceType, technicianName, odometerKm, serviceDate, notes, nextServiceDueDate, newHealthStatus } = req.body || {};
 
     if (!vehicleId || !serviceType || !technicianName || !odometerKm || !serviceDate) {
@@ -222,6 +266,7 @@ function createFleetApp(options = {}) {
 
     state.serviceHistory.push(newRecord);
     savePersistedRecords(state);
+    await invalidateVehiclesCache();
 
     res.status(201).json({
       success: true,

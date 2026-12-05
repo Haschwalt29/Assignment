@@ -39,6 +39,7 @@ services:
       DATABASE_USER: ${DATABASE_USER:-fleet_admin}
       DATABASE_PASSWORD: ${DATABASE_PASSWORD:-fleet_secure_password_2026}
       DATABASE_DATA_DIR: ${DATABASE_DATA_DIR:-/data/fleet}
+      REDIS_URL: redis://redis:6379
     volumes:
       - fleet_app_records:/data/fleet
     ports:
@@ -53,6 +54,21 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    networks:
+      - fleet_internal_net
+
+# Cache is an optimization, not a startup dependency; the API serves source data
+# when Redis is unavailable.
+  redis:
+    image: redis:7-alpine
+    container_name: fleet-redis
+    restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
     networks:
       - fleet_internal_net
 

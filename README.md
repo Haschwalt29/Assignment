@@ -94,3 +94,10 @@ npm run debug:recipe
 
 All 7 networking & HTTP debugging tests passed successfully!
 ```
+
+## Fleet Redis Vehicle Cache
+
+The Fleet vehicle-list cache key, 60-second TTL, write invalidation, Redis
+failure behavior, and measured call-count comparison are documented in
+[FLEET_REDIS_CACHE.md](./FLEET_REDIS_CACHE.md). Run cache coverage with
+`npm run test:fleet-cache`.
