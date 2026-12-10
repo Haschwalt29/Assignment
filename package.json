@@ -8,6 +8,7 @@
     "test": "node test/fleet.test.js",
     "test:fleet": "node test/fleet.test.js",
     "test:recipe": "node test/recipe-auth.test.js",
+    "test:realtime": "node test/recipe-realtime.test.js",
     "test:networking": "node test/recipe-networking.test.js",
     "debug:recipe": "node scripts/recipe_http_debug.js",
     "test:inventory": "node test/react-inventory.test.js",
