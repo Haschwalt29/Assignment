@@ -1,64 +1,52 @@
-# Recipe Planning App: WebSockets & Realtime Grocery List Sync
+# Weather-Aware Gardening Tool: Safe File Upload & Storage
 
-A dependency-free **RFC 6455 WebSocket** realtime synchronization service (`src/recipeRealtime.js`) for the **Recipe Planning App**, enabling live collaboration on **ingredient substitutions** and **grocery lists** (`/ws/grocery-lists/:listId`).
-
----
-
-## 1. Event Names & Payloads
-
-| Event | Direction | Payload |
-|---|---|---|
-| `grocery.snapshot` | Server -> Client (on connect/reconnect) | `{ event, listId, version, items, missedEvents }` |
-| `grocery.substitution_applied` | Client -> Server -> Room Broadcast | `{ event, eventId, listId?, baseVersion, originalIngredient, substituteIngredient, quantity, actorId?, timestamp? }` |
-| `grocery.ack` | Server -> Sender | `{ event, eventId, listId, version, duplicate }` |
-| `grocery.error` | Server -> Sender | `{ event, code, message, currentVersion? }` |
+A secure file upload and storage flow (`src/gardenUploadApp.js`) for a **Weather-Aware Gardening Tool**, allowing gardeners to attach **soil and leaf diagnostic photos** to garden plots (`plot-tomato-north`) for forecast-based frost/blight recommendations.
 
 ---
 
-## 2. Authorization, Reconnect & Stale/Duplicate Handling
+## 1. Upload & Storage Flow Diagram
 
-1. **Authorization (HTTP `Upgrade` Handshake)**:
-   - Extracts JWT from `Authorization: Bearer <token>` (or `?token=<jwt>`).
-   - Verifies signature and expiry via `verifyJwt()` (`401 Unauthorized` if missing/invalid/expired).
-   - Enforces ownership or `chef` role (`user.id === list.ownerId || user.role === 'chef'`), rejecting cross-account subscribers with `403 Forbidden` before completing the `101 Switching Protocols` handshake.
-
-2. **Reconnect Behavior**:
-   - Clients reconnect with exponential backoff + jitter and pass `?lastVersion=<n>` on the WebSocket URL.
-   - The server responds with `grocery.snapshot` containing the current `version`, `items`, and `missedEvents` (`eventLog.filter(e => e.version > lastVersion)`).
-
-3. **Duplicate & Stale Event Handling**:
-   - **Duplicate Events (`eventId` idempotency)**: Each list tracks `processedEventIds`. Re-sending an already-processed `eventId` after a brief disconnect does not duplicate the grocery item; the server replies with `grocery.ack` (`duplicate: true`).
-   - **Stale Events (`baseVersion` optimistic concurrency)**: If a client submits `baseVersion !== list.version`, the server rejects the mutation with `grocery.error` (`code: "STALE_VERSION"`, `currentVersion`) so the client reconciles before retrying.
-
----
-
-## 3. Compact Implementation Note & Edge Case
-
-- **Implementation**: Built directly on Node.js `http` + `crypto` (`encodeWsFrame` / `decodeWsFrames` in [`src/recipeRealtime.js`](./src/recipeRealtime.js)) with zero external WebSocket dependencies.
-- **Edge Cases Demonstrated**:
-  1. **Duplicate `eventId` Retry**: Re-sending `evt-1001` returns `grocery.ack` with `duplicate: true` and keeps `version: 2`.
-  2. **Stale `baseVersion` Conflict**: Sending `evt-1002` with `baseVersion: 1` when `list.version` is `2` returns `grocery.error` (`STALE_VERSION`, `currentVersion: 2`).
+```mermaid
+flowchart TD
+    Client["Gardener App (POST /api/garden/plots/:plotId/photos)"] --> Auth["1. Access Check (x-gardener-id == plot.ownerId)"]
+    Auth -->|Missing / Not Owner| Err401["401 Unauthorized / 403 Forbidden"]
+    Auth -->|Authorized| Size["2. Size Limit (<= 2 MB)"]
+    Size -->|> 2 MB| Err413["413 FILE_TOO_LARGE"]
+    Size -->|OK| Magic["3. MIME + Magic-Byte Check (JPEG/PNG/WebP)"]
+    Magic -->|Mismatch / SVG| Err415["415 INVALID_FILE_SIGNATURE"]
+    Magic -->|Valid Image| Store["4. Write UUID Filename to Isolated Storage (storage/garden-uploads/)"]
+    Store -->|Write Error| Cleanup["Cleanup Partial File -> 500 STORAGE_ERROR"]
+    Store -->|Success| Ok201["201 Created (photoId + forecastContext)"]
+```
 
 ---
 
-## 4. Verification (`npm run test:realtime`)
+## 2. Security Controls Applied
+
+1. **Type & Size Validation**: Enforces `MAX_FILE_SIZE_BYTES = 2 MB` (`413`) and validates both `Content-Type` and **magic bytes** (`FF D8 FF` JPEG, `89 50 4E 47` PNG, `RIFF....WEBP` WebP) to block disguised SVG/HTML XSS payloads (`415`).
+2. **Non-User-Controlled Filenames**: Ignores client-supplied filenames (such as `../../etc/passwd.png`) and generates `crypto.randomUUID() + ext`.
+3. **Storage Separation**: Files are written to an isolated directory outside any `express.static` web root and served only through `GET /api/garden/plots/:plotId/photos/:photoId` with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+4. **Access Checks**: Both upload and download require `x-gardener-id` matching `plot.ownerId` (`401` / `403`).
+5. **Failure Handling**: Partial writes are unlinked on error and surfaced as structured JSON errors.
+
+---
+
+## 3. Verification (`npm run test:garden-upload`)
 
 ```powershell
-npm run test:realtime
+npm run test:garden-upload
 ```
 
 ```text
-> assignment-app@1.0.0 test:realtime
-> node test/recipe-realtime.test.js
+> assignment-app@1.0.0 test:garden-upload
+> node test/garden-upload.test.js
 
---- Recipe Planning App: WebSockets & Realtime Events Test Suite ---
+--- Weather-Aware Gardening Tool: Safe File Upload Test Suite ---
 
-✔ Passed: Unauthenticated WebSocket upgrade rejected (401)
-✔ Passed: Non-owner WebSocket upgrade rejected (403 Forbidden)
-✔ Passed: Authorized substitution broadcasts in real time to connected subscribers
-✔ Passed (Edge Case): Duplicate eventId handled idempotently (duplicate: true)
-✔ Passed (Edge Case): Stale baseVersion rejected with STALE_VERSION
-✔ Passed: Reconnect with ?lastVersion=1 replays missed substitution events
+✔ Passed: Valid PNG stored with UUID filename outside web root
+✔ Passed: Access check blocks non-owner (403) and serves owner with nosniff (200)
+✔ Passed: Disguised SVG/HTML payload rejected by magic-byte check (415)
+✔ Passed: Oversized file rejected with 413 FILE_TOO_LARGE
 
-All 6 WebSocket & realtime event tests passed successfully!
+All 4 garden file upload tests passed successfully!
 ```
