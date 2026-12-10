@@ -1,64 +1,72 @@
-# Recipe Planning App: WebSockets & Realtime Grocery List Sync
+# Fleet Maintenance Tracker: System Design Fundamentals
 
-A dependency-free **RFC 6455 WebSocket** realtime synchronization service (`src/recipeRealtime.js`) for the **Recipe Planning App**, enabling live collaboration on **ingredient substitutions** and **grocery lists** (`/ws/grocery-lists/:listId`).
-
----
-
-## 1. Event Names & Payloads
-
-| Event | Direction | Payload |
-|---|---|---|
-| `grocery.snapshot` | Server -> Client (on connect/reconnect) | `{ event, listId, version, items, missedEvents }` |
-| `grocery.substitution_applied` | Client -> Server -> Room Broadcast | `{ event, eventId, listId?, baseVersion, originalIngredient, substituteIngredient, quantity, actorId?, timestamp? }` |
-| `grocery.ack` | Server -> Sender | `{ event, eventId, listId, version, duplicate }` |
-| `grocery.error` | Server -> Sender | `{ event, code, message, currentVersion? }` |
+A component-level system design for the **Fleet Maintenance Tracker** (`src/fleetApp.js`, `docker-compose.yml`), covering **vehicle health** (`OPTIMAL`, `SERVICE_DUE`, `CRITICAL_ALERT`), **service due dates**, and **maintenance records**.
 
 ---
 
-## 2. Authorization, Reconnect & Stale/Duplicate Handling
+## 1. Component-Level Architecture
 
-1. **Authorization (HTTP `Upgrade` Handshake)**:
-   - Extracts JWT from `Authorization: Bearer <token>` (or `?token=<jwt>`).
-   - Verifies signature and expiry via `verifyJwt()` (`401 Unauthorized` if missing/invalid/expired).
-   - Enforces ownership or `chef` role (`user.id === list.ownerId || user.role === 'chef'`), rejecting cross-account subscribers with `403 Forbidden` before completing the `101 Switching Protocols` handshake.
+```mermaid
+flowchart TD
+    Client["Fleet Dispatcher / Mechanic UI"] --> LB["API Gateway / Load Balancer"]
+    LB --> API["Fleet API Service (Stateless Node/Express)"]
 
-2. **Reconnect Behavior**:
-   - Clients reconnect with exponential backoff + jitter and pass `?lastVersion=<n>` on the WebSocket URL.
-   - The server responds with `grocery.snapshot` containing the current `version`, `items`, and `missedEvents` (`eventLog.filter(e => e.version > lastVersion)`).
+    API -->|Read-through 30s TTL| Cache["Redis Cache (CRITICAL_ALERT Dashboard)"]
+    API -->|ACID Writes & Queries| DBPrimary[("PostgreSQL Primary (vehicles, service_records)")]
+    API -.->|Async Enqueue| Queue["Notification & Report Queue"]
+    Queue --> Worker["Reminder Worker (Service Due Alerts)"]
 
-3. **Duplicate & Stale Event Handling**:
-   - **Duplicate Events (`eventId` idempotency)**: Each list tracks `processedEventIds`. Re-sending an already-processed `eventId` after a brief disconnect does not duplicate the grocery item; the server replies with `grocery.ack` (`duplicate: true`).
-   - **Stale Events (`baseVersion` optimistic concurrency)**: If a client submits `baseVersion !== list.version`, the server rejects the mutation with `grocery.error` (`code: "STALE_VERSION"`, `currentVersion`) so the client reconciles before retrying.
-
----
-
-## 3. Compact Implementation Note & Edge Case
-
-- **Implementation**: Built directly on Node.js `http` + `crypto` (`encodeWsFrame` / `decodeWsFrames` in [`src/recipeRealtime.js`](./src/recipeRealtime.js)) with zero external WebSocket dependencies.
-- **Edge Cases Demonstrated**:
-  1. **Duplicate `eventId` Retry**: Re-sending `evt-1001` returns `grocery.ack` with `duplicate: true` and keeps `version: 2`.
-  2. **Stale `baseVersion` Conflict**: Sending `evt-1002` with `baseVersion: 1` when `list.version` is `2` returns `grocery.error` (`STALE_VERSION`, `currentVersion: 2`).
+    DBPrimary -->|Streaming Replication| DBReplica[("PostgreSQL Read Replica")]
+    API -->|Heavy Read Offload| DBReplica
+```
 
 ---
 
-## 4. Verification (`npm run test:realtime`)
+## 2. Component Choices & Justifications
 
+- **API (`src/fleetApp.js`)**: Stateless Express REST API exposing `/api/fleet/vehicles`, `/api/fleet/records`, `/api/fleet/vehicles/:id/records`, and `/api/health`. Statelessness allows horizontal scaling behind a load balancer.
+- **Database (PostgreSQL)**: Chosen for **ACID transactions**—logging a service record (`POST /api/fleet/records`) must atomically insert into `service_records` and update `vehicles.health_status` and `vehicles.next_service_due_date` so vehicle health never drifts from maintenance history.
+- **Cache (Redis — Justified)**: Fleet dispatchers poll `GET /api/fleet/vehicles?status=CRITICAL_ALERT` frequently. Caching this filtered view with a 30s TTL (and invalidating on `POST /api/fleet/records`) cuts repetitive DB scans.
+- **Queue (Async Worker — Justified)**: Sending batch overdue-service reminders (SMS/email) or generating compliance PDFs is slow and failure-prone; offloading to a queue keeps `POST /api/fleet/records` latency low.
+- **Bottleneck**: Concurrent end-of-shift service check-ins (`POST /api/fleet/records`) contending on `vehicles` row locks and index updates, alongside high-frequency dashboard polling.
+- **Failure Boundary**:
+  - **Core vs. Non-Core**: If Redis or the notification queue is down, `POST /api/fleet/records` still commits to PostgreSQL (degrading gracefully without losing maintenance records).
+  - **DB Boundary**: If PostgreSQL or the persistent volume is unreachable, `/api/health` returns `503 degraded`, signaling the load balancer to stop routing traffic to that instance.
+- **One Scaling Option**: Add **stateless API replicas** behind the load balancer + a **PostgreSQL Read Replica** to serve `GET /api/fleet/vehicles` dashboard reads while reserving the primary for writes.
+
+---
+
+## 3. Assumptions
+
+1. **Read-Heavy Workload**: Dispatcher dashboard reads (`GET /api/fleet/vehicles`) outnumber mechanic write operations (`POST /api/fleet/records`) by ~10:1, justifying caching and read replicas.
+2. **Eventual Consistency Tolerance**: A 1–2 second replication lag or 30s cache TTL on dashboard lists is acceptable; individual vehicle record writes require strong consistency on the primary DB.
+3. **Single-Region Fleet**: All depots operate within one primary region, avoiding multi-master write conflicts.
+
+---
+
+## 4. Failure Case & How It Was Tested
+
+### Failure Case: Database Dependency Outage (`503 degraded`)
+- **Scenario**: PostgreSQL becomes unreachable while `fleet-app` is running.
+- **Behavior**: `GET /api/health` detects `dependencies.database.connected: false` and responds with HTTP `503` (`status: "degraded"`), isolating the failure at the health-check boundary so orchestrators/load balancers halt traffic routing.
+
+### Verification (`npm run test:fleet`)
 ```powershell
-npm run test:realtime
+npm run test:fleet
 ```
 
 ```text
-> assignment-app@1.0.0 test:realtime
-> node test/recipe-realtime.test.js
+> assignment-app@1.0.0 test:fleet
+> node test/fleet.test.js
 
---- Recipe Planning App: WebSockets & Realtime Events Test Suite ---
+--- Fleet Maintenance Tracker: Startup, Health & Persistence Test Suite ---
 
-✔ Passed: Unauthenticated WebSocket upgrade rejected (401)
-✔ Passed: Non-owner WebSocket upgrade rejected (403 Forbidden)
-✔ Passed: Authorized substitution broadcasts in real time to connected subscribers
-✔ Passed (Edge Case): Duplicate eventId handled idempotently (duplicate: true)
-✔ Passed (Edge Case): Stale baseVersion rejected with STALE_VERSION
-✔ Passed: Reconnect with ?lastVersion=1 replays missed substitution events
+✔ Passed: Healthcheck reports healthy when DB and volume are ready (200 OK)
+✔ Passed (Failure Case): Healthcheck returns 503 degraded when DB dependency fails
+✔ Passed: Queries seeded vehicles and health statuses
+✔ Passed: Writes new vehicle record to volume storage
+✔ Passed: Service record logged, vehicle health restored to OPTIMAL
+✔ Passed (Persistence): Volume data and maintenance updates survive restart
 
-All 6 WebSocket & realtime event tests passed successfully!
+All 6 Fleet Maintenance test scenarios passed successfully!
 ```
