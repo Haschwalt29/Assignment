@@ -10,6 +10,7 @@
     "test:recipe": "node test/recipe-auth.test.js",
     "test:realtime": "node test/recipe-realtime.test.js",
     "test:networking": "node test/recipe-networking.test.js",
+    "test:garden-upload": "node test/garden-upload.test.js",
     "debug:recipe": "node scripts/recipe_http_debug.js",
     "test:inventory": "node test/react-inventory.test.js",
     "test:library": "node test/test.js"
