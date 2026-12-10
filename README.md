@@ -1,96 +1,60 @@
-# Recipe Planning App: Networking & HTTP Debugging
+# Inventory Manager: Security Review & Threat Model
 
-An end-to-end networking and HTTP debugging investigation for the **Recipe Planning App** (`src/recipeApp.js`), tracing browser-to-server traffic for **ingredient substitutions** (`GET /api/substitutions`, `POST /api/grocery-lists/:listId/substitute`) and **grocery list reads** (`GET /api/grocery-lists/:listId`).
-
----
-
-## 1. Request Path: Browser to Server
-
-When a user on the recipe planner frontend (`http://localhost:5173` or `https://planner.homecook.local`) replaces `"heavy cream"` with `"coconut cream"` in grocery list `list-101` (`POST /api/grocery-lists/list-101/substitute`):
-
-1. **DNS Resolution**:
-   - The browser checks its internal DNS cache, OS resolver cache (`/etc/hosts` / Windows DNS client), and recursive DNS servers for the API hostname (`A` IPv4 / `AAAA` IPv6 records).
-   - Locally, `dns.promises.lookup('localhost')` resolved to `::1` (IPv6) in `7.58ms`.
-2. **TCP & TLS Handshake**:
-   - **TCP**: Browser opens a TCP connection to `<resolved-ip>:<port>` via the 3-way handshake (`SYN` -> `SYN-ACK` -> `ACK`). If no process is listening, the kernel immediately replies `RST` (`ECONNREFUSED`).
-   - **TLS (Production HTTPS)**: Over port `443`, the client sends `ClientHello` (SNI hostname + TLS 1.3 cipher suites), verifies the server certificate chain against the OS/browser CA trust store (SAN match + validity window), and completes ECDHE key exchange before any HTTP bytes or JWT `Authorization` headers traverse the wire.
-3. **CORS Preflight (`OPTIONS`)**:
-   - Because the request sends `Authorization: Bearer <jwt>` and `Content-Type: application/json` from a different origin (`http://localhost:5173` -> API port), it is **not** a CORS simple request.
-   - The browser first sends `OPTIONS /api/grocery-lists/list-101/substitute` with `Origin`, `Access-Control-Request-Method: POST`, and `Access-Control-Request-Headers: authorization, content-type`.
-4. **HTTP Request, Routing & Status Codes**:
-   - Once preflight succeeds (`204 No Content`), the browser sends the `POST` payload.
-   - Express routes the request through CORS middleware -> `express.json()` -> `authenticateToken` -> `requireListOwnershipOrChef` -> handler, returning:
-     - `204 No Content`: Valid CORS preflight approved
-     - `200 OK`: Successful login or grocery list / substitution catalog lookup
-     - `201 Created`: Ingredient substitution persisted to the grocery list
-     - `400 Bad Request`: Missing `originalIngredient` or `substituteIngredient`
-     - `401 Unauthorized`: Missing, malformed, or expired Bearer JWT
-     - `403 Forbidden`: Cross-user grocery list access (IDOR) or disallowed CORS origin/header
-     - `404 Not Found`: Unknown `listId`
-     - `500 Internal Server Error`: Unhandled exception caught by centralized error middleware
+A focused security review, threat model, and hardening implementation for the **Inventory Manager** (`scripts/inventory_service.py`), which manages **stock thresholds** and **supplier replenishment purchase orders**.
 
 ---
 
-## 2. Reproduced Network / API Failure & Diagnosis
+## 1. Threat Model (5 Assets, 3 Threats & Mitigations)
 
-### Failure Case: Missing CORS Middleware on Express 5 (`OPTIONS 200` without CORS Headers)
-- **Symptom in Browser**: Clicking *"Substitute Ingredient"* on the frontend fails in the browser network tab (`CORS error`) even though server access logs show HTTP `200` for `OPTIONS /api/grocery-lists/list-101/substitute`.
-- **Reproduced Output** (`npm run debug:recipe` with `corsEnabled: false`):
-  ```text
-  [3. API/CORS Failure Reproduction] Sending preflight OPTIONS on 127.0.0.1:53884 (CORS disabled)...
-    HTTP Status: 200 (6.89ms), Allow: POST
-    Access-Control-Allow-Origin: <MISSING>
-    Access-Control-Allow-Headers: <MISSING>
-    Diagnosis: Express auto-responded 200 (Allow: POST) without CORS headers; browser aborts subsequent POST with CORS error.
-  ```
-- **Root-Cause Diagnosis**: Because a `POST` route exists at `/api/grocery-lists/:listId/substitute`, Express 5's router automatically handles `OPTIONS` with `200 OK` and `Allow: POST`. Without explicit CORS middleware, `Access-Control-Allow-Origin` and `Access-Control-Allow-Headers` (`Authorization`, `Content-Type`) are omitted, so the browser blocks the actual `POST` before sending the JWT.
-- **Secondary Transport Failure Tested**: Connecting to an unbound port reproduces kernel-level TCP `ECONNREFUSED` (`SYN` -> `RST`), verified in both `recipe_http_debug.js` and `recipe-networking.test.js`.
+### 5 Assets
+1. **Supplier Replenishment Order Queue (`POST /api/inventory/replenish`)**: Financial commitment to external suppliers (`Precision Parts Corp`, `Apex Clean Air Ltd`).
+2. **Stock Thresholds & Inventory Counts (`thresholds.json` / `GET /api/inventory/thresholds`)**: Triggers `CRITICAL_LOW` and `REORDER_NEEDED` alerts.
+3. **Supplier Metadata (Names, Lead Times, Unit Costs)**: Commercial vendor relationships and supply-chain timing.
+4. **Service Authentication Secret (`INVENTORY_API_TOKEN`)**: Grants authority to dispatch replenishment purchase orders.
+5. **Operational & Audit Logs (`inventory.log`)**: Records threshold breaches, bind failures, and PO creation (`PO-1001`).
 
----
-
-## 3. Compact Implementation Note & Edge Case
-
-### Implementation (`src/recipeApp.js`)
-- Added allowlist-based CORS middleware in `createRecipeApp()` permitting `http://localhost:5173` and `https://planner.homecook.local` with methods `GET, POST, OPTIONS` and headers `Content-Type, Authorization, X-Request-Id`.
-- Always emits `Vary: Origin` so intermediate caches/CDNs never serve one origin's `Access-Control-Allow-Origin` header to another origin.
-- Added `GET /api/substitutions` (supporting `?ingredient=` filtering) for frontend substitution lookup.
-
-### Edge Case Demonstrated: Untrusted Origin & Disallowed Preflight Header
-- **Untrusted Origin (`Origin: https://evil-scraper.example`)**:
-  - Preflight `OPTIONS` returns `403 CORS_ORIGIN_NOT_ALLOWED` with no `Access-Control-Allow-Origin` header.
-  - `GET /api/substitutions` omits `Access-Control-Allow-Origin` and sets `Vary: Origin`, preventing browser scripts on untrusted sites from reading substitution data.
-- **Disallowed Custom Header (`Access-Control-Request-Headers: authorization, x-debug-bypass`)**:
-  - Even from an allowlisted origin, requesting an unapproved header returns `403 CORS_HEADER_NOT_ALLOWED`.
+### 3 Threats & Mitigations
+| Threat | Impact | Mitigation |
+|---|---|---|
+| **1. Broken Access Control (Unauthorized PO Dispatch)** | Any unauthenticated caller can trigger `POST /api/inventory/replenish`, creating fraudulent supplier orders or exhausting budget. | Require `Authorization: Bearer <token>` on `POST /api/inventory/replenish`, verified via `hmac.compare_digest` against `os.environ["INVENTORY_API_TOKEN"]` (`401` if missing/invalid). |
+| **2. Injection & Unbounded Input Abuse** | Malformed `sku` strings or boolean/oversized `quantity` values (`True`, `-5`, `999999`) corrupt logs, bypass type checks (`isinstance(True, int)` is `True` in Python), or cause inflated POs. | Enforce strict regex `^[A-Z0-9-]{3,24}$` on `sku`, explicitly reject `bool`, and bound `quantity` to `1..10000` (`400 Bad Request`). |
+| **3. Secrets & Sensitive-Data Exposure** | Hardcoding API tokens in source control or leaking stack traces/tokens in logs compromises supplier ordering. | Read `INVENTORY_API_TOKEN` exclusively from environment variables (never committed); return sanitized JSON errors without stack traces. |
 
 ---
 
-## 4. Verification & Test Commands
+## 2. Security Review Findings & Fix Implemented
 
-```powershell
-# Run Recipe Auth tests (11 assertions)
-npm run test:recipe
+- **Injection**: `sku` is now validated against `[A-Z0-9-]{3,24}` and `quantity` rejects booleans and out-of-range integers (`1..10000`).
+- **Broken Access Control (Fixed)**: `POST /api/inventory/replenish` previously had no authentication. Added constant-time Bearer token verification (`hmac.compare_digest`) in [`scripts/inventory_service.py`](./scripts/inventory_service.py).
+- **Sensitive-Data Exposure**: Error responses return generic messages (`Unauthorized`, `Invalid SKU format`) without internal paths or stack traces.
+- **Secrets Handling**: `INVENTORY_API_TOKEN` is injected via environment variables; no secrets are committed.
 
-# Run Networking & HTTP Debugging tests (7 assertions)
-npm run test:networking
+---
 
-# Run live DNS / TCP / CORS debugging trace
-npm run debug:recipe
+## 3. Verification & Test Output
+
+Run in WSL2 Ubuntu:
+```bash
+python3 test/test_inventory_security.py
 ```
 
-### Observed Output (`npm run test:networking`)
+### Observed Output
 ```text
-> assignment-app@1.0.0 test:networking
-> node test/recipe-networking.test.js
+test_authorized_replenish_succeeds (__main__.TestInventorySecurity.test_authorized_replenish_succeeds) ... ok
+test_invalid_token_blocked (__main__.TestInventorySecurity.test_invalid_token_blocked) ... ok
+test_malformed_sku_and_boolean_quantity_rejected (__main__.TestInventorySecurity.test_malformed_sku_and_boolean_quantity_rejected) ... ok
+test_unauthenticated_replenish_blocked (__main__.TestInventorySecurity.test_unauthenticated_replenish_blocked) ... ok
 
---- Recipe Planning App: Networking & HTTP Debugging Test Suite ---
+----------------------------------------------------------------------
+Ran 4 tests in 0.247s
 
-✔ Passed: DNS lookup resolves localhost -> ::1
-✔ Passed (Failure Reproduction): Closed port triggers ECONNREFUSED during TCP handshake
-✔ Passed (Failure Reproduction): Missing CORS middleware returns 200 Allow: POST without Access-Control-Allow-Origin (browser blocks POST)
-✔ Passed: Preflight OPTIONS returns 204 with Access-Control-Allow-Origin and Vary: Origin
-✔ Passed: End-to-end authenticated substitution and catalog filter succeed with CORS headers
-✔ Passed (Edge Case): Untrusted origin blocked on preflight (403) and omitted from Allow-Origin
-✔ Passed (Edge Case): Disallowed custom preflight header rejected with 403 CORS_HEADER_NOT_ALLOWED
-
-All 7 networking & HTTP debugging tests passed successfully!
+OK
 ```
+
+---
+
+## 4. Trade-off Note
+
+- **Shared Environment Bearer Token (`INVENTORY_API_TOKEN`) vs. Per-User JWT/RBAC**:
+  - **Choice Made**: Used a constant-time shared Bearer token from `INVENTORY_API_TOKEN` for machine-to-machine replenishment calls.
+  - **Trade-off**: Zero external dependencies and simple rotation via environment/secret manager, but lacks per-operator audit attribution (`who` triggered the PO) and granular roles (`viewer` vs. `purchasing_manager`), which would require JWTs or mTLS in a multi-user warehouse deployment.

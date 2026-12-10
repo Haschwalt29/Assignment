@@ -5,9 +5,11 @@ Designed for Linux/WSL execution and port-binding troubleshooting demos.
 """
 
 import argparse
+import hmac
 import json
 import logging
 import os
+import re
 import signal
 import sys
 from datetime import datetime, timezone
@@ -112,6 +114,17 @@ def make_handler(state, logger):
                 self._send_json(404, {"success": False, "error": "Route not found"})
                 return
 
+            # Enforce Bearer token authentication from environment (never hardcoded)
+            expected_token = os.environ.get("INVENTORY_API_TOKEN", "")
+            auth_header = self.headers.get("Authorization", "")
+            if not expected_token or not auth_header.startswith("Bearer "):
+                self._send_json(401, {"success": False, "error": "Unauthorized: Bearer token required"})
+                return
+            provided_token = auth_header[len("Bearer "):].strip()
+            if not hmac.compare_digest(provided_token, expected_token):
+                self._send_json(401, {"success": False, "error": "Unauthorized: Invalid API token"})
+                return
+
             content_len = int(self.headers.get("Content-Length", "0"))
             raw_body = self.rfile.read(content_len) if content_len > 0 else b"{}"
             try:
@@ -122,12 +135,15 @@ def make_handler(state, logger):
 
             sku = body.get("sku")
             quantity = body.get("quantity")
+            if not isinstance(sku, str) or not re.fullmatch(r"[A-Z0-9-]{3,24}", sku):
+                self._send_json(400, {"success": False, "error": "Invalid SKU format"})
+                return
             item = next((i for i in state["items"] if i["sku"] == sku), None)
             if not item:
                 self._send_json(404, {"success": False, "error": f"Unknown SKU: {sku}"})
                 return
-            if not isinstance(quantity, int) or quantity < 1:
-                self._send_json(400, {"success": False, "error": "quantity must be a positive integer"})
+            if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity < 1 or quantity > 10000:
+                self._send_json(400, {"success": False, "error": "quantity must be an integer between 1 and 10000"})
                 return
 
             order = {
